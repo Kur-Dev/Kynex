@@ -73,7 +73,7 @@ Unlike traditional desktop players that copy video frames through the CPU, **Kyn
 ## Platforms & System Requirements
 
 - **OS:** Windows 10 (1809+) or Windows 11 (`x86_64`)
-- **Graphics:** Any GPU supporting DirectX 12 (including integrated Intel HD/UHD 500+ or AMD Vega graphics)
+- **Graphics:** Any GPU supporting DirectX 11 (including integrated Intel HD/UHD 500+ or AMD Vega graphics)
 - **Required Runtime Library:** `libmpv-2.dll` (`x86_64`) alongside `Kynex.exe` (included in official releases)
 - **Optional for Streaming:** `yt-dlp.exe` alongside `Kynex.exe` or on system `PATH`
 
