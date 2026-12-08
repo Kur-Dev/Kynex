@@ -1,0 +1,40 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Binarios locales y dependencias nativas en raíz
+/Kynex.exe
+*.exe
+*.dll
+*.so
+*.dylib
+*.msi
+
+# Releases, paquetes y checksums
+/dist_zips/
+/dist/
+*.zip
+*.7z
+SHA256SUMS.txt
+
+# Scripts locales y carpeta de respaldo (no versionar)
+/scripts/
+*.ps1
+/Antiguo Markdown/
+
+# Logs, temporales y caché de cookies/emotes
+*.log
+*.tmp
+*.part
+kynex_browser_cookies/
+kynex_emotes_*/
+kynex_temp_videos_*/
+kynex_thumbs_*/
+
+# Sistema operativo y editores
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
