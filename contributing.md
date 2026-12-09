@@ -1,4 +1,4 @@
-# Contributing to Kynex Media Player (`v0.8.0`)
+# Contributing to Kynex Media Player (`v0.9.0`)
 
 Thank you for your interest in contributing to **Kynex**! Because this project prioritizes **GPU-accelerated playback**, **low resource usage**, **clean modular code**, and **user security**, please follow these guidelines before submitting a Pull Request.
 
@@ -36,9 +36,9 @@ Thank you for your interest in contributing to **Kynex**! Because this project p
 
 Run these on Windows before opening a PR (see `dev_notes.md` for details):
 
-- **Local Playback & Folders:** Open single video files (`.mp4`, `.mkv`, `.webm`, etc.) and a folder with subfolders; confirm playback, natural sorting, *Auto-Next*, and *Continuar / Reiniciar* behavior.
-- **Subtitles & Audio:** Confirm embedded and external subtitles appear, subtitle presets/margins adjust with the control bar and bottom edge, and audio tracks/volume (`0%–200%`) + mute work.
-- **Shortcuts & Windowing:** Test custom/default keyboard shortcuts, resize, maximize, minimize/restore, and fullscreen (`F` / `ESC`).
+- **Local Playback & Folders:** Open single video files (confirming it appends to the queue without interrupting active playback) and a folder with subfolders; confirm playback, natural sorting, *Auto-Next*, and *Continuar / Reiniciar* behavior.
+- **Decoding & Subtitles/Audio:** Test decoding/codec modes (`Automático`, `Hardware D3D11/DXVA2`, `Software/CPU`, `Preferir H.264`), confirm embedded/external subtitles appear with proper margins, and verify audio tracks/volume (`0%–200%`) + mute.
+- **Shortcuts, Context Menu & Windowing:** Test custom/default keyboard shortcuts, smart context-menu/submenu positioning near the bottom edge, playlist context-menu actions, resize, maximize, minimize/restore, and fullscreen (`F` / `ESC`).
 - **Window Capture:** Share the window on Discord via *Applications → Kynex* and via *Screen*; the video must be visible in both.
-- **Themes & Persistence:** Open *Personalizar apariencia…*, create/edit/delete a custom theme, and verify themes, history, resume positions, and shortcuts persist across restarts.
-- **Streaming & Chat (if touched):** Test URL playback with `yt-dlp`, quality selection, live chat with emotes, `EN VIVO` notifications, and confirm temporary files are cleaned up on close.
+- **Themes & Persistence:** Open *Personalizar apariencia…*, create/edit/delete a custom theme, and verify themes, history, resume positions, decoding mode, and shortcuts persist across restarts.
+- **Streaming & Chat (if touched):** Test cold-start direct URL playback and YouTube mixes (`RD...` / `RDMM...`), live-stream quality stability (Twitch/Kick), cookie-free startup and manual browser-cookie selection, live chat with emotes, `EN VIVO` notifications, and confirm temporary files are cleaned up on close.
