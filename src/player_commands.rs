@@ -392,6 +392,52 @@ impl KynexApp {
         self.start_playback_path(path, window);
     }
 
+    pub(crate) fn open_single_file_from_dialog(&mut self, path: &str, window: &mut Window) {
+        let p_ref = Path::new(path);
+        if !p_ref.exists() {
+            self.show_error_notice("El archivo seleccionado no existe".into());
+            return;
+        }
+
+        let is_playing_now =
+            self.has_media || self.pending_load.is_some() || self.pending_stream.is_some();
+        let path_owned = path.to_string();
+
+        if is_video_extension(p_ref) {
+            self.playlist.add_paths(&[path_owned.clone()]);
+        } else {
+            let already = self.playlist.items.iter().any(|it| it.path == path_owned);
+            if !already {
+                self.playlist.items.push(PlaylistItem {
+                    path: path_owned.clone(),
+                    title: extract_file_name(path),
+                    ephemeral: false,
+                });
+            }
+        }
+
+        if !is_playing_now {
+            if let Some(idx) = self
+                .playlist
+                .items
+                .iter()
+                .position(|it| it.path == path_owned)
+            {
+                self.play_playlist_index(idx, window);
+            } else {
+                self.start_playback_path(path, window);
+            }
+        } else {
+            self.playlist_switch_prompt = false;
+            self.save_last_session_snapshot();
+            self.playback_store.save();
+            self.top_alert = Some((
+                format!("Añadido a la lista: {}", extract_file_name(path)),
+                Instant::now() + Duration::from_secs(3),
+            ));
+        }
+    }
+
     pub(crate) fn play_playlist_index(&mut self, idx: usize, window: &mut Window) {
         if let Some(target_path) = self.playlist.switch_to_index(idx) {
             self.start_playback_path(&target_path, window);
@@ -759,7 +805,7 @@ impl KynexApp {
                     let path_str = path.to_string_lossy().to_string();
                     let _ = win_handle.update(cx, |_, window, cx| {
                         let _ = this.update(cx, |app, cx| {
-                            app.open_media(&path_str, window);
+                            app.open_single_file_from_dialog(&path_str, window);
                             cx.notify();
                         });
                     });

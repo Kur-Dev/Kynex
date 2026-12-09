@@ -346,7 +346,10 @@ fn parse_progress_percent(line: &str) -> Option<f32> {
     Some((pct / 100.0).clamp(0.0, 1.0))
 }
 
-fn probe_ytdlp_json(url: &str, cookie_arg: Option<&str>) -> Option<Value> {
+fn probe_ytdlp_json(
+    url: &str,
+    cookie_arg: Option<&str>,
+) -> Result<Value, streaming::StreamFailureHint> {
     let mut cmd = Command::new("yt-dlp");
     cmd.args([
         "-J",
@@ -362,11 +365,20 @@ fn probe_ytdlp_json(url: &str, cookie_arg: Option<&str>) -> Option<Value> {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let out = cmd.output().ok()?;
+    let out = cmd
+        .output()
+        .map_err(|_| streaming::StreamFailureHint::Other)?;
     if !out.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if browser_cookies::is_dpapi_error(&stderr) {
+            return Err(streaming::StreamFailureHint::CookieDpapiFailed);
+        }
+        if browser_cookies::is_auth_or_age_error(&stderr) {
+            return Err(streaming::StreamFailureHint::RequiresAuthOrAge);
+        }
+        return Err(streaming::StreamFailureHint::Other);
     }
-    serde_json::from_slice::<Value>(&out.stdout).ok()
+    serde_json::from_slice::<Value>(&out.stdout).map_err(|_| streaming::StreamFailureHint::Other)
 }
 
 pub fn effective_limit_mbps(limit_mbps: f64, use_half: bool) -> f64 {
@@ -469,34 +481,33 @@ impl TempVideoCache {
         std::mem::take(&mut guard.events)
     }
 
-    /// Reutiliza opciones ya resueltas en StreamCache sin volver a consultar la API.
-    pub fn probe_from_cached(&self, url: &str, title: &str, options: Vec<TempQualityOption>) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard
-                .events
-                .push(TempDownloadEvent::ProbeReady(TempProbeResult {
-                    url: url.to_string(),
-                    title: title.to_string(),
-                    options,
-                    error: None,
-                }));
-        }
-    }
-
     pub fn probe_options(&self, url: &str, fallback_title: &str, known_duration: f64) {
         let url_owned = url.to_string();
         let fallback_owned = fallback_title.to_string();
         let inner = Arc::clone(&self.inner);
 
         std::thread::spawn(move || {
-            let mut json_opt = probe_ytdlp_json(&url_owned, None);
-            if json_opt.is_none() && streaming::needs_browser_cookies_fallback(&url_owned) {
-                for cand in browser_cookies::detect_browser_candidates() {
-                    if let Some(v) = probe_ytdlp_json(&url_owned, Some(&cand.ytdl_spec)) {
-                        json_opt = Some(v);
-                        break;
+            let mut json_opt = None;
+            match probe_ytdlp_json(&url_owned, None) {
+                Ok(v) => json_opt = Some(v),
+                Err(streaming::StreamFailureHint::RequiresAuthOrAge)
+                    if streaming::needs_browser_cookies_fallback(&url_owned) =>
+                {
+                    for cand in browser_cookies::detect_browser_candidates() {
+                        match probe_ytdlp_json(&url_owned, Some(&cand.ytdl_spec)) {
+                            Ok(v) => {
+                                browser_cookies::mark_working_browser(cand.name);
+                                json_opt = Some(v);
+                                break;
+                            }
+                            Err(streaming::StreamFailureHint::CookieDpapiFailed) => {
+                                browser_cookies::mark_browser_dpapi_failed(cand.name);
+                            }
+                            Err(_) => {}
+                        }
                     }
                 }
+                Err(_) => {}
             }
 
             let res = match json_opt {
@@ -605,11 +616,7 @@ impl TempVideoCache {
                 let kbps = ((eff_mbps * 125_000.0) / 1024.0).round().max(64.0) as u64;
                 cmd.args(["--limit-rate", &format!("{kbps}K")]);
             }
-            if streaming::needs_browser_cookies_fallback(&url_owned) {
-                if let Some(first) = browser_cookies::detect_browser_candidates().first() {
-                    cmd.args(["--cookies-from-browser", &first.ytdl_spec]);
-                }
-            }
+            // Intentamos siempre primero sin --cookies-from-browser para evitar fallos DPAPI innecesarios.
             cmd.arg(&url_owned);
             cmd.stdout(Stdio::piped()).stderr(Stdio::null());
             #[cfg(windows)]

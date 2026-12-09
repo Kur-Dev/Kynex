@@ -1,5 +1,6 @@
 use crate::ad_mitigation;
 use crate::browser_cookies;
+use crate::config::{CookieBrowser, DecodeMode};
 use crate::live_chat;
 use crate::mpv_engine::PlaybackState;
 use crate::stream_cache;
@@ -11,6 +12,38 @@ use crate::url_dialog;
 use crate::{KynexApp, SharedState};
 use gpui::{Context, Window};
 use std::time::{Duration, Instant};
+
+fn safe_video_ytdl_format(raw: &str, decode_mode: DecodeMode) -> String {
+    let trimmed = raw.trim();
+    let fallback = match decode_mode {
+        DecodeMode::Hardware => {
+            "bestvideo[vcodec!=none]+bestaudio[acodec!=none]/best[vcodec!=none]"
+        }
+        DecodeMode::PreferH264 => {
+            "bestvideo[vcodec^=avc1]+bestaudio[acodec!=none]/best[vcodec^=avc1]/bestvideo[vcodec!=none][vcodec!^=av01][vcodec!^=vp9]+bestaudio[acodec!=none]/bestvideo[vcodec!=none][vcodec!^=av01]+bestaudio[acodec!=none]/best[vcodec!=none]"
+        }
+        DecodeMode::AutoSafe | DecodeMode::SoftwareCpu => {
+            "bestvideo[vcodec!=none][vcodec!^=av01]+bestaudio[acodec!=none]/best[vcodec!=none][vcodec!^=av01]/bestvideo[vcodec!=none]+bestaudio[acodec!=none]/best[vcodec!=none]"
+        }
+    };
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    let adapted = if trimmed.contains("vcodec") {
+        trimmed.to_string()
+    } else {
+        match decode_mode {
+            DecodeMode::Hardware => trimmed.to_string(),
+            DecodeMode::PreferH264 => trimmed
+                .replace("bestvideo", "bestvideo[vcodec^=avc1]")
+                .replace("/best[", "/best[vcodec^=avc1]["),
+            DecodeMode::AutoSafe | DecodeMode::SoftwareCpu => trimmed
+                .replace("bestvideo", "bestvideo[vcodec!=none][vcodec!^=av01]")
+                .replace("/best[", "/best[vcodec!=none][vcodec!^=av01]["),
+        }
+    };
+    format!("{adapted}/{fallback}")
+}
 
 impl KynexApp {
     pub(crate) fn is_live_stream(&self) -> bool {
@@ -111,9 +144,15 @@ impl KynexApp {
     ) {
         if let Some(ref p) = self.engine {
             let raw_opts = ad_mitigation::build_ytdl_raw_options(url, candidate);
+            let safe_fmt =
+                safe_video_ytdl_format(self.stream_quality.ytdl_format(), self.config.decode_mode);
+            eprintln!(
+                "[KYNEX] apply_stream_ytdl_options url={} fmt={} raw_opts={}",
+                url, safe_fmt, raw_opts
+            );
             p.set_property_str("ytdl", "yes");
             p.set_property_str("ytdl-raw-options", &raw_opts);
-            p.set_ytdl_format(self.stream_quality.ytdl_format());
+            p.set_ytdl_format(&safe_fmt);
         }
     }
 
@@ -129,7 +168,6 @@ impl KynexApp {
         url: &str,
         cookie: Option<&browser_cookies::BrowserCandidate>,
     ) -> (String, Option<String>, bool) {
-        // Solo reproducir archivo temporal cuando la descarga llegó al 100% (nunca .part incompleto)
         if let Some(temp_path) = self.temp_cache.ready_path(url) {
             self.twitch_proxy = None;
             self.clear_stream_ytdl_options();
@@ -161,6 +199,11 @@ impl KynexApp {
                 if let (Some(p), Some(aurl)) = (self.engine.as_ref(), cached.audio_url.as_ref()) {
                     p.set_property_str("audio-files", aurl);
                 }
+                eprintln!(
+                    "[KYNEX] prepare_stream_target CACHE HIT url={} has_audio={}",
+                    url,
+                    cached.audio_url.is_some()
+                );
                 return (resolved, cached.title, true);
             }
         }
@@ -171,16 +214,22 @@ impl KynexApp {
             }
             if let Some(ref proxy) = self.twitch_proxy {
                 self.clear_stream_ytdl_options();
-                self.stream_cache
-                    .prefetch_in_background(url, self.stream_quality.ytdl_format());
+                self.stream_cache.prefetch_in_background(
+                    url,
+                    self.stream_quality.ytdl_format(),
+                    self.config.decode_mode,
+                );
                 return (proxy.twitch_channel_url(&channel), Some(channel), false);
             }
         }
 
         self.twitch_proxy = None;
         self.apply_stream_ytdl_options(url, cookie);
-        self.stream_cache
-            .prefetch_in_background(url, self.stream_quality.ytdl_format());
+        self.stream_cache.prefetch_in_background(
+            url,
+            self.stream_quality.ytdl_format(),
+            self.config.decode_mode,
+        );
         (url.to_string(), None, false)
     }
 
@@ -202,7 +251,8 @@ impl KynexApp {
             return;
         };
 
-        p.set_ytdl_format(new_tier.ytdl_format());
+        let safe_fmt = safe_video_ytdl_format(new_tier.ytdl_format(), self.config.decode_mode);
+        p.set_ytdl_format(&safe_fmt);
 
         let target_h = new_tier.target_height();
         let vtracks = p.get_video_tracks();
@@ -244,8 +294,21 @@ impl KynexApp {
             guard.mpv_path.clear();
         }
 
-        let candidates = browser_cookies::detect_browser_candidates();
-        self.apply_stream_ytdl_options(url, candidates.first());
+        let chosen_cookie = if !matches!(
+            self.config.cookie_browser,
+            CookieBrowser::None | CookieBrowser::Auto
+        ) {
+            match browser_cookies::get_cached_cookie_candidates(self.config.cookie_browser) {
+                Some(list) => list.into_iter().next(),
+                None => {
+                    browser_cookies::prewarm_in_background(self.config.cookie_browser);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        self.apply_stream_ytdl_options(url, chosen_cookie.as_ref());
         p.set_property_str("audio-files", "");
         if let Some(pos) = resume_at {
             p.set_property_str("start", &format!("{pos:.3}"));
@@ -379,8 +442,22 @@ impl KynexApp {
         self.url_dialog.cursor_byte = url.len();
         self.url_dialog.set_connecting(connecting_notice.clone());
 
-        let candidates = browser_cookies::detect_browser_candidates();
-        let pending = streaming::PendingStreamConnect::new(url.clone(), candidates);
+        let candidates =
+            match browser_cookies::get_cached_cookie_candidates(self.config.cookie_browser) {
+                Some(list) => list,
+                None => {
+                    browser_cookies::prewarm_in_background(self.config.cookie_browser);
+                    Vec::new()
+                }
+            };
+        let mut pending = streaming::PendingStreamConnect::new(url.clone(), candidates);
+        if !matches!(
+            self.config.cookie_browser,
+            CookieBrowser::None | CookieBrowser::Auto
+        ) && !pending.cookie_candidates.is_empty()
+        {
+            let _ = pending.advance_cookie();
+        }
         let first_cookie = pending.current_cookie().cloned();
         self.pending_stream = Some(pending);
 
@@ -445,12 +522,6 @@ impl KynexApp {
         self.temp_download_dialog
             .sync_limit_input(self.config.temp_download_limit_mbps);
 
-        if let Some(cached) = self.stream_cache.get_ready(&url) {
-            if let Some(opts) = cached.temp_options {
-                self.temp_cache.probe_from_cached(&url, &title, opts);
-                return;
-            }
-        }
         let known_dur =
             if self.has_media && self.current_media_path.as_deref() == Some(url.as_str()) {
                 self.playback.duration.max(self.known_stream_duration)
@@ -527,6 +598,25 @@ impl KynexApp {
                 self.url_dialog.close();
             }
             url_dialog::UrlDialogAction::Submit(url) => {
+                if streaming::is_youtube_playlist_url(&url) {
+                    if self.is_active_stream_playing() {
+                        self.url_dialog.phase =
+                            url_dialog::UrlDialogPhase::ConfirmReplaceOrQueue(url);
+                        return;
+                    }
+                    self.stream_cache.fetch_playlist_in_background(&url, true);
+                    if let Some(single_url) = streaming::youtube_single_video_url(&url) {
+                        self.begin_stream_connect(
+                            single_url,
+                            Some("Cargando video y expandiendo Mix/playlist…".to_string()),
+                            window,
+                        );
+                    } else {
+                        self.url_dialog
+                            .set_connecting(Some("Cargando playlist/Mix de YouTube…".to_string()));
+                    }
+                    return;
+                }
                 if self.temp_cache.ready_path(&url).is_some() {
                     self.top_alert = Some((
                         "Esta URL ya tiene una descarga temporal lista en esta sesión.".to_string(),
@@ -545,6 +635,20 @@ impl KynexApp {
                 self.begin_stream_connect(url, switching_notice, window);
             }
             url_dialog::UrlDialogAction::PlayNow(url) => {
+                if streaming::is_youtube_playlist_url(&url) {
+                    self.stream_cache.fetch_playlist_in_background(&url, true);
+                    if let Some(single_url) = streaming::youtube_single_video_url(&url) {
+                        self.begin_stream_connect(
+                            single_url,
+                            Some("Cargando video y expandiendo Mix/playlist…".to_string()),
+                            window,
+                        );
+                    } else {
+                        self.url_dialog
+                            .set_connecting(Some("Cargando playlist/Mix de YouTube…".to_string()));
+                    }
+                    return;
+                }
                 if self.temp_cache.ready_path(&url).is_some() {
                     self.top_alert = Some((
                         "Reproduciendo desde descarga temporal lista en caché.".to_string(),
@@ -558,6 +662,17 @@ impl KynexApp {
                 );
             }
             url_dialog::UrlDialogAction::QueueInPlaylist { url, title } => {
+                if streaming::is_youtube_playlist_url(&url) {
+                    self.stream_cache.fetch_playlist_in_background(&url, false);
+                    if self.url_dialog.mode != url_dialog::UrlDialogMode::Search {
+                        self.url_dialog.close();
+                    }
+                    self.resume_toast = Some((
+                        "Importando Mix/playlist a la lista en segundo plano…".to_string(),
+                        Instant::now() + Duration::from_secs(4),
+                    ));
+                    return;
+                }
                 let resolved_title = title
                     .filter(|t| !t.trim().is_empty())
                     .or_else(|| self.stream_cache.get_title(&url))
@@ -565,8 +680,11 @@ impl KynexApp {
                 let added = self
                     .playlist
                     .enqueue_stream_without_selecting(&url, resolved_title.clone());
-                self.stream_cache
-                    .prefetch_in_background(&url, self.stream_quality.ytdl_format());
+                self.stream_cache.prefetch_in_background(
+                    &url,
+                    self.stream_quality.ytdl_format(),
+                    self.config.decode_mode,
+                );
                 if self.url_dialog.mode != url_dialog::UrlDialogMode::Search {
                     self.url_dialog.close();
                 }

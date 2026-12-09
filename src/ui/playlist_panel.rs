@@ -47,6 +47,12 @@ pub enum PlaylistPanelAction {
     DismissSwitchPrompt,
     Close,
     ScrollDelta(i32),
+    OpenContextMenu {
+        x: f32,
+        y: f32,
+        queue_index: Option<usize>,
+    },
+    DismissContextMenu,
 }
 
 pub struct PlaylistPanelProps<'a> {
@@ -106,7 +112,14 @@ pub fn render_playlist_panel<V: 'static>(
     };
 
     let available_h = (props.win_height - bottom_offset - 62.0 - toolbar_h - prompt_h).max(160.0);
-    let visible_rows = ((available_h / 42.0).floor() as usize).max(4);
+    let row_est = if props.active_tab == PlaylistPanelTab::Queue
+        && props.items.iter().any(|it| is_stream_url(&it.path))
+    {
+        38.0
+    } else {
+        32.0
+    };
+    let visible_rows = ((available_h / row_est).floor() as usize).max(4);
 
     let total_len = match props.active_tab {
         PlaylistPanelTab::Queue => props.items.len(),
@@ -537,10 +550,12 @@ pub fn render_playlist_panel<V: 'static>(
     let mut list_body = div()
         .id("playlist-scroll-body")
         .flex_1()
-        .p_2()
+        .min_h_0()
+        .overflow_hidden()
+        .p_1p5()
         .flex()
         .flex_col()
-        .gap_1()
+        .gap_0p5()
         .on_scroll_wheel({
             let on_action = on_action.clone();
             cx.listener(move |this, event: &ScrollWheelEvent, win, cx| {
@@ -598,6 +613,7 @@ pub fn render_playlist_panel<V: 'static>(
                         None
                     };
                     let on_play = on_action.clone();
+                    let on_right = on_action.clone();
                     let on_star = on_action.clone();
                     let on_remove = on_action.clone();
                     let star_target = item.path.clone();
@@ -650,6 +666,22 @@ pub fn render_playlist_panel<V: 'static>(
                                 on_play(this, PlaylistPanelAction::PlayIndex(idx), win, cx);
                             }),
                         )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, win, cx| {
+                                cx.stop_propagation();
+                                on_right(
+                                    this,
+                                    PlaylistPanelAction::OpenContextMenu {
+                                        x: f32::from(ev.position.x),
+                                        y: f32::from(ev.position.y),
+                                        queue_index: Some(idx),
+                                    },
+                                    win,
+                                    cx,
+                                );
+                            }),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -658,14 +690,14 @@ pub fn render_playlist_panel<V: 'static>(
                                 .justify_between()
                                 .gap_2()
                                 .pr_2()
-                                .py_1p5()
+                                .py_1()
                                 .child(
                                     div()
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .gap_2()
-                                        .child(div().w(px(3.0)).h(px(20.0)).rounded_full().bg(
+                                        .child(div().w(px(3.0)).h(px(16.0)).rounded_full().bg(
                                             if is_current {
                                                 rgb(t.accent)
                                             } else {
@@ -1178,19 +1210,33 @@ pub fn render_playlist_panel<V: 'static>(
         }
     }
 
+    let on_panel_left = on_action.clone();
+    let on_panel_right = on_action.clone();
     div()
         .id("playlist-panel")
         .occlude()
+        .overflow_hidden()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|_this, _ev, _win, cx| {
+            cx.listener(move |this, _ev, win, cx| {
                 cx.stop_propagation();
+                on_panel_left(this, PlaylistPanelAction::DismissContextMenu, win, cx);
             }),
         )
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(|_this, _ev, _win, cx| {
+            cx.listener(move |this, ev: &gpui::MouseDownEvent, win, cx| {
                 cx.stop_propagation();
+                on_panel_right(
+                    this,
+                    PlaylistPanelAction::OpenContextMenu {
+                        x: f32::from(ev.position.x),
+                        y: f32::from(ev.position.y),
+                        queue_index: None,
+                    },
+                    win,
+                    cx,
+                );
             }),
         )
         .absolute()

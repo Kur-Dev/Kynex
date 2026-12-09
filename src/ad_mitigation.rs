@@ -24,7 +24,7 @@ pub fn detect_platform(url: &str) -> StreamPlatform {
     }
 }
 
-/// Combina cookies del navegador (solo cuando aplican) con opciones seguras de yt-dlp.
+/// Combina cookies del navegador (solo cuando aplican) con opciones rápidas y seguras de yt-dlp.
 pub fn build_ytdl_raw_options(url: &str, cookie: Option<&BrowserCandidate>) -> String {
     let mut parts: Vec<String> = Vec::new();
     let platform = detect_platform(url);
@@ -40,8 +40,15 @@ pub fn build_ytdl_raw_options(url: &str, cookie: Option<&BrowserCandidate>) -> S
 
     match platform {
         StreamPlatform::YouTube => {
-            // Marca segmentos patrocinados como capítulos para omitirlos automáticamente en VOD.
-            parts.push("sponsorblock-mark=sponsor".to_string());
+            // Evita expandir Mixes/playlists completas en reproducción directa.
+            parts.push("no-playlist=".to_string());
+            // Evita descargar subtítulos durante el arranque inicial del video.
+            parts.push("no-write-subs=".to_string());
+            parts.push("no-write-auto-subs=".to_string());
+            parts.push("sub-langs=(es|en).*".to_string());
+            if cookie.is_none() {
+                parts.push("extractor-args=youtube:player_client=android".to_string());
+            }
         }
         StreamPlatform::Twitch | StreamPlatform::Kick => {
             parts.push("no-part=".to_string());

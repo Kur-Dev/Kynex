@@ -1282,7 +1282,7 @@ fn run_ytdlp_flat_with_cookies(
     thumb_dir: &PathBuf,
     cookies_spec: Option<&str>,
 ) -> Result<Vec<SearchResultItem>, String> {
-    let mut cmd = Command::new("yt-dlp");
+    let mut cmd = crate::streaming::ytdlp_command();
     if let Some(spec) = cookies_spec {
         cmd.args(["--cookies-from-browser", spec]);
     }
@@ -1315,24 +1315,81 @@ fn run_ytdlp_flat_with_cookies(
             .get("id")
             .and_then(|x| x.as_str())
             .unwrap_or("")
+            .trim()
             .to_string();
+        let playlist_id = v
+            .get("playlist_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim();
+        let ie_key = v
+            .get("ie_key")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim();
         let title = v
             .get("title")
             .and_then(|x| x.as_str())
             .unwrap_or("Sin título")
             .to_string();
-        let url = v
+        let raw_url = v
             .get("webpage_url")
             .or_else(|| v.get("url"))
             .and_then(|x| x.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                if platform == SearchPlatform::YouTube && !id.is_empty() {
-                    format!("https://www.youtube.com/watch?v={id}")
-                } else {
-                    String::new()
-                }
-            });
+            .map(str::trim)
+            .unwrap_or("");
+        let is_playlist_id = |s: &str| {
+            s.starts_with("RD")
+                || s.starts_with("PL")
+                || s.starts_with("OLAK")
+                || s.starts_with("UU")
+                || s.starts_with("LL")
+                || s.starts_with("FL")
+                || s.starts_with("UL")
+        };
+        let mut url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+            raw_url.to_string()
+        } else if platform == SearchPlatform::YouTube && raw_url.starts_with('/') {
+            format!("https://www.youtube.com{raw_url}")
+        } else if platform == SearchPlatform::YouTube
+            && !raw_url.is_empty()
+            && (is_playlist_id(raw_url)
+                || ie_key.eq_ignore_ascii_case("YoutubeTab")
+                || ie_key.eq_ignore_ascii_case("YoutubePlaylist"))
+        {
+            format!("https://www.youtube.com/playlist?list={raw_url}")
+        } else if platform == SearchPlatform::YouTube
+            && !raw_url.is_empty()
+            && !raw_url.contains('/')
+        {
+            format!("https://www.youtube.com/watch?v={raw_url}")
+        } else if platform == SearchPlatform::YouTube && !playlist_id.is_empty() && !id.is_empty() {
+            if playlist_id.starts_with("RD") {
+                format!("https://www.youtube.com/watch?v={id}&list={playlist_id}&start_radio=1")
+            } else {
+                format!("https://www.youtube.com/watch?v={id}&list={playlist_id}")
+            }
+        } else if platform == SearchPlatform::YouTube && !id.is_empty() {
+            if is_playlist_id(&id)
+                || ie_key.eq_ignore_ascii_case("YoutubeTab")
+                || ie_key.eq_ignore_ascii_case("YoutubePlaylist")
+            {
+                format!("https://www.youtube.com/playlist?list={id}")
+            } else {
+                format!("https://www.youtube.com/watch?v={id}")
+            }
+        } else {
+            String::new()
+        };
+        if platform == SearchPlatform::YouTube && !url.is_empty() {
+            url = crate::streaming::normalize_youtube_mix_url(&url);
+            if crate::streaming::is_youtube_playlist_url(&url) {
+                eprintln!(
+                    "[KYNEX] yt_search Mix/playlist: title={:?} url={}",
+                    title, url
+                );
+            }
+        }
         if url.is_empty() {
             continue;
         }

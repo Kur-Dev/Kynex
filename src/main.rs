@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // Consola visible para diagnóstico
 
 mod ad_mitigation;
 mod browser_cookies;
@@ -40,7 +40,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use temp_video_cache::{TempDownloadEvent, TempDownloadStatus};
-use ui::context_menu::{ContextMenuAction, ContextMenuProps, ContextSubmenu, render_context_menu};
+use ui::context_menu::{
+    ContextMenuAction, ContextMenuProps, ContextSubmenu, PlaylistContextTarget, render_context_menu,
+};
 use ui::controls_bar::{CONTROLS_HEIGHT, ControlsBarProps, render_controls_bar};
 use ui::folder_progress_modal::{
     FolderProgressAction, FolderProgressPrompt, render_folder_progress_modal,
@@ -206,6 +208,7 @@ pub struct KynexApp {
     pub(crate) context_menu_open: bool,
     pub(crate) context_menu_pos: (f32, f32),
     pub(crate) context_submenu: Option<ContextSubmenu>,
+    pub(crate) context_menu_playlist_target: Option<usize>,
     pub(crate) controls_visible: bool,
     pub(crate) last_mouse_move: Instant,
     pub(crate) last_sub_margin: i32,
@@ -317,6 +320,7 @@ impl KynexApp {
         self.theme_selector_open = false;
         self.playlist_panel_open = false;
         self.context_menu_open = false;
+        self.context_menu_playlist_target = None;
         self.volume_popover_open = false;
         self.quality_menu_open = false;
         self.is_dragging_volume = false;
@@ -429,7 +433,7 @@ impl KynexApp {
                     }
                     updated = true;
                 }
-                TempDownloadEvent::Failed { error } => {
+                TempDownloadEvent::Failed { error, .. } => {
                     self.pending_temp_cancel = None;
                     self.temp_toast = Some((error, Instant::now() + Duration::from_secs(4)));
                     updated = true;
@@ -460,6 +464,83 @@ impl KynexApp {
             if bg.is_live.is_some() && self.current_media_path.as_deref() == Some(bg.url.as_str()) {
                 updated = true;
             }
+        }
+
+        for pl in self.stream_cache.poll_playlist_imports() {
+            if pl.entries.is_empty() {
+                eprintln!(
+                    "[KYNEX] poll_playlist_imports vacío: play_first={} hint={:?} error={:?} url={}",
+                    pl.play_first, pl.hint, pl.error, pl.source_url
+                );
+                if let Some(seed_url) = streaming::youtube_single_video_url(&pl.source_url) {
+                    if !pl.play_first {
+                        let seed_title = self
+                            .stream_cache
+                            .get_title(&seed_url)
+                            .unwrap_or_else(|| streaming::stream_display_title(&seed_url));
+                        if self
+                            .playlist
+                            .enqueue_stream_without_selecting(&seed_url, seed_title)
+                        {
+                            self.stream_cache.prefetch_in_background(
+                                &seed_url,
+                                self.stream_quality.ytdl_format(),
+                                self.config.decode_mode,
+                            );
+                        }
+                        self.resume_toast = Some((
+                            "Mix no expandido por YouTube; se añadió el video semilla a la lista."
+                                .to_string(),
+                            Instant::now() + Duration::from_secs(4),
+                        ));
+                    }
+                    updated = true;
+                    continue;
+                }
+                if pl.play_first
+                    && self.url_dialog.open
+                    && self.url_dialog.phase == url_dialog::UrlDialogPhase::Connecting
+                {
+                    self.url_dialog
+                        .set_error(streaming::classify_stream_failure_with_hint(
+                            &pl.source_url,
+                            pl.tried_cookies,
+                            pl.hint,
+                        ));
+                } else if let Some(err) = pl.error {
+                    self.resume_toast = Some((err, Instant::now() + Duration::from_secs(4)));
+                }
+                updated = true;
+                continue;
+            }
+            let mut added_count = 0usize;
+            let mut first_url: Option<String> = None;
+            for (entry_url, entry_title) in pl.entries {
+                if first_url.is_none() {
+                    first_url = Some(entry_url.clone());
+                }
+                if self
+                    .playlist
+                    .enqueue_stream_without_selecting(&entry_url, entry_title)
+                {
+                    added_count += 1;
+                }
+            }
+            if pl.play_first && streaming::youtube_single_video_url(&pl.source_url).is_none() {
+                if let Some(first) = first_url {
+                    if let Some(idx) = self.playlist.items.iter().position(|it| it.path == first) {
+                        self.playlist.current_index = Some(idx);
+                    }
+                    self.begin_stream_connect(first, None, window);
+                }
+            }
+            if added_count > 0 {
+                self.resume_toast = Some((
+                    format!("Se añadieron {added_count} videos de la playlist/Mix a la lista"),
+                    Instant::now() + Duration::from_secs(4),
+                ));
+            }
+            updated = true;
         }
 
         if let Some((_msg, until)) = &self.error_notice {
@@ -567,8 +648,7 @@ impl KynexApp {
         }
 
         if let Some(mut pending) = self.pending_stream.take() {
-            let path_matches = new_mpv_path.is_empty()
-                || new_mpv_path == pending.url
+            let path_matches = new_mpv_path == pending.url
                 || self.expected_mpv_path.as_deref() == Some(new_mpv_path.as_str());
             if !new_metrics.idle_active && path_matches {
                 pending.saw_active_load = true;
@@ -581,6 +661,15 @@ impl KynexApp {
                         && !new_metrics.idle_active));
 
             if pending.started_at.elapsed() >= Duration::from_millis(120) && frame_ready {
+                eprintln!(
+                    "[KYNEX] frame_ready: has_video={} has_audio={} vo_configured={} pos={:.2} dur={:.2} url={}",
+                    new_metrics.has_video_track,
+                    new_metrics.has_audio_track,
+                    new_metrics.vo_configured,
+                    new_state.time_pos,
+                    new_state.duration,
+                    pending.url
+                );
                 let initial_title = self
                     .stream_cache
                     .get_title(&pending.url)
@@ -626,12 +715,45 @@ impl KynexApp {
                 return true;
             }
 
-            let failed_early = pending.started_at.elapsed() >= Duration::from_millis(700)
+            if self.expected_mpv_path.as_deref() == Some(pending.url.as_str())
+                && (new_metrics.idle_active
+                    || pending.started_at.elapsed() >= Duration::from_secs(2))
+                && self
+                    .stream_cache
+                    .get_ready(&pending.url)
+                    .is_some_and(|c| c.resolved_url.is_some())
+            {
+                let (play_target, cached_title, is_cached) =
+                    self.prepare_stream_target(&pending.url, None);
+                if is_cached && play_target != pending.url {
+                    eprintln!(
+                        "[KYNEX] stream_cache listo durante espera; cambiando a URL resuelta: {}",
+                        pending.url
+                    );
+                    if let Some(t) = cached_title {
+                        self.current_stream_title = Some(t);
+                    }
+                    self.expected_mpv_path = Some(play_target.clone());
+                    if let Some(ref p) = self.engine {
+                        p.load_file(&play_target);
+                        p.set_property_str("pause", "no");
+                    }
+                    pending.started_at = Instant::now();
+                    pending.saw_active_load = false;
+                    self.pending_stream = Some(pending);
+                    return true;
+                }
+            }
+
+            let cache_in_flight = self.stream_cache.is_in_flight(&pending.url);
+            let failed_early = !cache_in_flight
+                && pending.started_at.elapsed() >= Duration::from_millis(700)
                 && pending.saw_active_load
                 && new_metrics.idle_active;
-            let idle_too_long =
-                pending.started_at.elapsed() >= Duration::from_secs(5) && new_metrics.idle_active;
-            let timed_out = pending.started_at.elapsed() >= Duration::from_secs(14);
+            let idle_too_long = !cache_in_flight
+                && pending.started_at.elapsed() >= Duration::from_secs(12)
+                && new_metrics.idle_active;
+            let timed_out = pending.started_at.elapsed() >= Duration::from_secs(30);
 
             if failed_early || idle_too_long || timed_out {
                 if self.expected_mpv_path.as_deref() != Some(pending.url.as_str()) {
@@ -650,8 +772,18 @@ impl KynexApp {
                     return true;
                 }
 
-                if streaming::needs_browser_cookies_fallback(&pending.url) {
-                    if let Some(next_cand) = pending.advance_cookie().cloned() {
+                let cache_hint = self.stream_cache.failure_hint(&pending.url);
+                let allow_cookies = matches!(
+                    cache_hint,
+                    None | Some(streaming::StreamFailureHint::RequiresAuthOrAge)
+                        | Some(streaming::StreamFailureHint::BotCheck)
+                );
+
+                if allow_cookies && streaming::needs_browser_cookies_fallback(&pending.url) {
+                    while let Some(next_cand) = pending.advance_cookie().cloned() {
+                        if browser_cookies::is_browser_dpapi_failed(next_cand.name) {
+                            continue;
+                        }
                         self.apply_stream_ytdl_options(&pending.url, Some(&next_cand));
                         if let Some(ref p) = self.engine {
                             p.load_file(&pending.url);
@@ -662,17 +794,53 @@ impl KynexApp {
                     }
                 }
 
-                let err = streaming::classify_stream_failure(&pending.url);
-                self.has_media = false;
-                self.twitch_proxy = None;
-                self.current_media_path = None;
-                self.expected_mpv_path = None;
-                self.current_stream_title = None;
-                self.known_stream_duration = 0.0;
-                self.status = "Arrastra un video (.mkv, .mp4) aqui".into();
-                window.set_window_title("Kynex");
-                if let Some(ref surface) = self.surface {
-                    surface.set_visible(false);
+                // Si empezó con cookies de navegador y falló, reintentar automáticamente SIN cookies
+                if pending.cookie_step > 0 && !pending.tried_no_cookie_fallback {
+                    eprintln!(
+                        "[KYNEX] Reintentando stream sin cookies tras fallo con navegador: {}",
+                        pending.url
+                    );
+                    pending.reset_to_no_cookie();
+                    self.stream_cache.invalidate(&pending.url);
+                    self.apply_stream_ytdl_options(&pending.url, None);
+                    if let Some(ref p) = self.engine {
+                        p.load_file(&pending.url);
+                        p.set_property_str("pause", "no");
+                    }
+                    self.pending_stream = Some(pending);
+                    return true;
+                }
+
+                eprintln!(
+                    "[KYNEX] stream connect failed: early={} idle={} timeout={} step={} hint={:?} url={}",
+                    failed_early,
+                    idle_too_long,
+                    timed_out,
+                    pending.cookie_step,
+                    cache_hint,
+                    pending.url
+                );
+                let err = streaming::classify_stream_failure_with_hint(
+                    &pending.url,
+                    pending.cookie_step > 0,
+                    cache_hint,
+                );
+                if !self.has_media {
+                    self.twitch_proxy = None;
+                    self.current_media_path = None;
+                    self.expected_mpv_path = None;
+                    self.current_stream_title = None;
+                    self.known_stream_duration = 0.0;
+                    self.status = err.message().to_string();
+                    window.set_window_title("Kynex");
+                    if let Some(ref surface) = self.surface {
+                        surface.set_visible(false);
+                    }
+                } else {
+                    self.status = err.message().to_string();
+                    if let Some(ref surface) = self.surface {
+                        surface.set_visible(true);
+                    }
                 }
                 self.url_dialog.set_error(err);
                 return true;
@@ -781,7 +949,7 @@ impl KynexApp {
                     }
                     return true;
                 } else {
-                    let timeout_secs = if is_url { 14 } else { 3 };
+                    let timeout_secs = if is_url { 25 } else { 3 };
                     let failed_cached = pending.fast_cached
                         && ((pending.saw_active_load
                             && pending.started_at.elapsed() >= Duration::from_millis(600)
@@ -797,8 +965,7 @@ impl KynexApp {
                                 if self.expected_mpv_path.as_deref() != Some(orig_url.as_str()) {
                                     self.stream_cache.invalidate(&orig_url);
                                     self.twitch_proxy = None;
-                                    let candidates = browser_cookies::detect_browser_candidates();
-                                    self.apply_stream_ytdl_options(&orig_url, candidates.first());
+                                    self.apply_stream_ytdl_options(&orig_url, None);
                                     if let Some(ref p) = self.engine {
                                         p.set_property_str("audio-files", "");
                                         self.expected_mpv_path = Some(orig_url.clone());
@@ -894,9 +1061,9 @@ impl KynexApp {
         if self.has_media && is_current_stream && !self.eof_handled {
             let is_live = self.is_live_stream();
             if !recently_seeked && !self.is_playing_ready_temp() {
-                if let Some(new_auto_tier) = self
-                    .stream_quality
-                    .on_metrics_tick(new_metrics, !new_state.paused)
+                if let Some(new_auto_tier) =
+                    self.stream_quality
+                        .on_metrics_tick(new_metrics, !new_state.paused, is_live)
                 {
                     self.apply_quality_change(new_auto_tier, true);
                     updated = true;
@@ -1791,6 +1958,15 @@ impl Render for KynexApp {
                 cx,
                 |this, action, win, cx| {
                     this.wake_controls();
+                    if !matches!(
+                        action,
+                        PlaylistPanelAction::OpenContextMenu { .. }
+                            | PlaylistPanelAction::ScrollDelta(_)
+                    ) {
+                        this.context_menu_open = false;
+                        this.context_menu_playlist_target = None;
+                        this.context_submenu = None;
+                    }
                     match action {
                         PlaylistPanelAction::SwitchTab(tab) => {
                             this.playlist_tab = tab;
@@ -1915,6 +2091,22 @@ impl Render for KynexApp {
                                 this.playlist_scroll =
                                     this.playlist_scroll.saturating_sub((-delta) as usize);
                             }
+                        }
+                        PlaylistPanelAction::OpenContextMenu { x, y, queue_index } => {
+                            this.tracks_menu_open = false;
+                            this.theme_selector_open = false;
+                            this.volume_popover_open = false;
+                            this.quality_menu_open = false;
+                            this.context_submenu = None;
+                            this.context_menu_pos = (x, y);
+                            this.context_menu_playlist_target = queue_index;
+                            this.context_menu_open = true;
+                            this.wake_controls();
+                        }
+                        PlaylistPanelAction::DismissContextMenu => {
+                            this.context_menu_open = false;
+                            this.context_menu_playlist_target = None;
+                            this.context_submenu = None;
                         }
                     }
                     cx.notify();
@@ -2430,6 +2622,20 @@ impl Render for KynexApp {
         }
 
         if self.context_menu_open {
+            let playlist_target = self.context_menu_playlist_target.and_then(|idx| {
+                self.playlist
+                    .items
+                    .get(idx)
+                    .map(|it| PlaylistContextTarget {
+                        index: idx,
+                        title: it.title.clone(),
+                        in_library: self
+                            .history_store
+                            .library
+                            .iter()
+                            .any(|e| e.target == it.path),
+                    })
+            });
             let ctx_menu = render_context_menu(
                 ContextMenuProps {
                     x: self.context_menu_pos.0,
@@ -2440,10 +2646,13 @@ impl Render for KynexApp {
                     is_fullscreen: window.is_fullscreen(),
                     can_show_live_chat: can_show_chat,
                     live_chat_open: self.live_chat_open,
+                    playlist_target,
                     active_submenu: self.context_submenu,
                     tracks: &self.tracks,
                     themes: &self.themes,
                     active_theme_id: &self.config.theme_id,
+                    active_decode_mode: self.config.decode_mode,
+                    active_cookie_browser: self.config.cookie_browser,
                     theme: &theme,
                 },
                 cx,
@@ -2501,12 +2710,124 @@ impl Render for KynexApp {
                             this.select_subtitle_and_remember(id, &label);
                             this.close_all_menus();
                         }
+                        ContextMenuAction::SelectDecodeMode(mode) => {
+                            this.config.decode_mode = mode;
+                            this.config.save();
+                            if let Some(ref p) = this.engine {
+                                p.apply_decode_mode(mode);
+                                p.show_osd_text(&format!("Decodificación: {}", mode.label()));
+                            }
+                            if let Some(url) = this
+                                .current_media_path
+                                .as_deref()
+                                .filter(|u| streaming::is_stream_url(u))
+                                .map(str::to_string)
+                            {
+                                this.stream_cache.invalidate(&url);
+                                this.apply_stream_ytdl_options(&url, None);
+                            }
+                            this.resume_toast = Some((
+                                format!("Modo cambiado: {}", mode.label()),
+                                Instant::now() + Duration::from_secs(4),
+                            ));
+                            this.close_all_menus();
+                        }
+                        ContextMenuAction::SelectCookieBrowser(browser) => {
+                            browser_cookies::cleanup_temp_cookies();
+                            browser_cookies::prewarm_in_background(browser);
+                            this.config.cookie_browser = browser;
+                            this.config.save();
+                            this.stream_cache.set_cookie_browser(browser);
+                            if let Some(url) = this
+                                .current_media_path
+                                .as_deref()
+                                .filter(|u| streaming::is_stream_url(u))
+                                .map(str::to_string)
+                            {
+                                this.stream_cache.invalidate(&url);
+                                let chosen = if !matches!(
+                                    browser,
+                                    config::CookieBrowser::None | config::CookieBrowser::Auto
+                                ) {
+                                    browser_cookies::get_cached_cookie_candidates(browser)
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .next()
+                                } else {
+                                    None
+                                };
+                                this.apply_stream_ytdl_options(&url, chosen.as_ref());
+                            }
+                            this.resume_toast = Some((
+                                format!("Cookies de navegador: {}", browser.label()),
+                                Instant::now() + Duration::from_secs(4),
+                            ));
+                            this.close_all_menus();
+                        }
+                        ContextMenuAction::UpdateYtDlp => {
+                            this.close_all_menus();
+                            match streaming::check_or_update_ytdlp() {
+                                Ok(msg) => {
+                                    this.top_alert =
+                                        Some((msg, Instant::now() + Duration::from_secs(5)));
+                                }
+                                Err(err) => {
+                                    this.show_error_notice(err);
+                                }
+                            }
+                        }
                         ContextMenuAction::SelectTheme(id) => {
                             this.apply_theme(&id);
                             this.close_all_menus();
                         }
                         ContextMenuAction::OpenThemeEditor => {
                             this.open_theme_editor();
+                        }
+                        ContextMenuAction::PlaylistPlayIndex(idx) => {
+                            this.context_menu_open = false;
+                            this.context_menu_playlist_target = None;
+                            this.play_playlist_index(idx, win);
+                        }
+                        ContextMenuAction::PlaylistToggleLibrary(idx) => {
+                            if let Some(item) = this.playlist.items.get(idx).cloned() {
+                                let added =
+                                    this.history_store.toggle_library(&item.path, &item.title);
+                                if added {
+                                    this.live_monitor
+                                        .request_refresh(&this.history_store.library);
+                                }
+                                this.top_alert = Some((
+                                    if added {
+                                        format!("Guardado en Biblioteca: {}", item.title)
+                                    } else {
+                                        format!("Quitado de Biblioteca: {}", item.title)
+                                    },
+                                    Instant::now() + Duration::from_secs(3),
+                                ));
+                            }
+                            this.context_menu_open = false;
+                            this.context_menu_playlist_target = None;
+                        }
+                        ContextMenuAction::PlaylistRemoveIndex(idx) => {
+                            let was_current = this.playlist.current_index == Some(idx);
+                            this.playlist.remove_at(idx);
+                            if was_current {
+                                if let Some(cur) = this.playlist.current_index {
+                                    this.play_playlist_index(cur, win);
+                                }
+                            }
+                            this.save_last_session_snapshot();
+                            this.playback_store.save();
+                            this.context_menu_open = false;
+                            this.context_menu_playlist_target = None;
+                        }
+                        ContextMenuAction::PlaylistClearAll => {
+                            this.playlist.clear();
+                            this.playlist_switch_prompt = false;
+                            this.save_last_session_snapshot();
+                            this.playback_store.save();
+                            this.context_menu_open = false;
+                            this.context_menu_playlist_target = None;
                         }
                     }
                     cx.notify();
@@ -2773,6 +3094,7 @@ fn main() {
                     Ok(eng) => {
                         eng.command_str(&format!("set volume {:.0}", cfg.volume.clamp(0.0, 200.0)));
                         eng.apply_subtitle_style(&cfg.sub_style);
+                        eng.apply_decode_mode(cfg.decode_mode);
 
                         let worker_eng = Arc::clone(&eng);
                         let worker_shared = Arc::clone(&shared);
@@ -2914,7 +3236,19 @@ fn main() {
                     pending_quality_seek: None,
                     stream_metrics: streaming::StreamMetrics::default(),
                     stream_quality: stream_quality::StreamQualityState::default(),
-                    stream_cache: stream_cache::StreamCache::new(),
+                    stream_cache: {
+                        let sc = stream_cache::StreamCache::new();
+                        sc.set_cookie_browser(cfg.cookie_browser);
+                        browser_cookies::prewarm_in_background(cfg.cookie_browser);
+                        std::thread::spawn(|| {
+                            if let Some(ver) = streaming::ytdlp_version() {
+                                eprintln!("[KYNEX] yt-dlp detectado: {ver}");
+                            } else {
+                                eprintln!("[KYNEX] AVISO: yt-dlp no encontrado junto a Kynex.exe ni en PATH");
+                            }
+                        });
+                        sc
+                    },
                     temp_cache: temp_video_cache::TempVideoCache::new(),
                     temp_download_dialog: TempDownloadDialogState::default(),
                     pending_temp_cancel: None,
@@ -2957,6 +3291,7 @@ fn main() {
                     context_menu_open: false,
                     context_menu_pos: (0.0, 0.0),
                     context_submenu: None,
+                    context_menu_playlist_target: None,
                     controls_visible: true,
                     last_mouse_move: Instant::now(),
                     last_sub_margin: 28,

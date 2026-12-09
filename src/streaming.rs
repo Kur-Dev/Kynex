@@ -1,4 +1,5 @@
 use crate::browser_cookies::BrowserCandidate;
+use std::process::Command;
 use std::time::Instant;
 
 /// Indica si una ruta o enlace corresponde a un stream HTTP/HTTPS.
@@ -106,23 +107,59 @@ pub enum UrlValidationError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamFailureHint {
+    RequiresAuthOrAge,
+    BotCheck,
+    CookieDpapiFailed,
+    HttpForbiddenOrRateLimit,
+    MissingDependency,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UrlDialogError {
     ConnectionFailed,
     InvalidAddress,
     UnsupportedFormat,
     RequiresAgeVerification,
+    BotVerificationRequired,
+    CookieDecryptionFailed,
+    HttpForbiddenOrRateLimit,
+    MissingDependency,
+    MissingYtDlp,
+    PlaylistLoadFailed,
 }
 
 impl UrlDialogError {
     pub fn message(self) -> &'static str {
         match self {
-            UrlDialogError::ConnectionFailed => "No se pudo conectar. Revisa tu conexión",
+            UrlDialogError::ConnectionFailed => {
+                "No se pudo conectar o resolver el video. Revisa tu conexión o actualiza yt-dlp"
+            }
             UrlDialogError::InvalidAddress => {
                 "Dirección no válida. Revisa que el enlace esté completo"
             }
             UrlDialogError::UnsupportedFormat => "Formato no compatible",
             UrlDialogError::RequiresAgeVerification => {
-                "Contenido restringido (+18) o privado. Inicia sesión en tu navegador e inténtalo de nuevo"
+                "Contenido restringido (+18) o con inicio de sesión. Elige un navegador en Clic derecho → Cookies de navegador"
+            }
+            UrlDialogError::BotVerificationRequired => {
+                "YouTube pidió verificación antibot. Elige un navegador en Clic derecho → Cookies de navegador o actualiza yt-dlp"
+            }
+            UrlDialogError::CookieDecryptionFailed => {
+                "El navegador tiene bloqueada o cifrada (v20) la base de cookies. Cierra el navegador, usa Firefox o vuelve a Ninguno"
+            }
+            UrlDialogError::HttpForbiddenOrRateLimit => {
+                "El servidor rechazó la solicitud (HTTP 403/429). Prueba actualizar yt-dlp o usar cookies de navegador"
+            }
+            UrlDialogError::MissingDependency => {
+                "Falta una dependencia para resolver YouTube (ffmpeg o runtime JS/Deno). Revisa la consola"
+            }
+            UrlDialogError::MissingYtDlp => {
+                "No se encontró yt-dlp.exe junto a Kynex.exe ni en el PATH del sistema"
+            }
+            UrlDialogError::PlaylistLoadFailed => {
+                "No se pudo cargar la playlist o Mix de YouTube. Revisa tu conexión o que el enlace sea público"
             }
         }
     }
@@ -335,13 +372,15 @@ impl StreamPlaybackInfo {
 }
 
 /// Seguimiento no bloqueante de una conexión URL recién iniciada.
+/// `cookie_step == 0` prueba siempre SIN cookies; `1..=N` prueba los navegadores detectados.
 #[derive(Clone, Debug)]
 pub struct PendingStreamConnect {
     pub url: String,
     pub started_at: Instant,
     pub saw_active_load: bool,
     pub cookie_candidates: Vec<BrowserCandidate>,
-    pub cookie_index: usize,
+    pub cookie_step: usize,
+    pub tried_no_cookie_fallback: bool,
 }
 
 impl PendingStreamConnect {
@@ -351,28 +390,139 @@ impl PendingStreamConnect {
             started_at: Instant::now(),
             saw_active_load: false,
             cookie_candidates,
-            cookie_index: 0,
+            cookie_step: 0,
+            tried_no_cookie_fallback: false,
         }
     }
 
+    pub fn reset_to_no_cookie(&mut self) {
+        self.cookie_step = 0;
+        self.tried_no_cookie_fallback = true;
+        self.started_at = Instant::now();
+        self.saw_active_load = false;
+    }
+
     pub fn current_cookie(&self) -> Option<&BrowserCandidate> {
-        self.cookie_candidates.get(self.cookie_index)
+        self.cookie_step
+            .checked_sub(1)
+            .and_then(|idx| self.cookie_candidates.get(idx))
     }
 
     pub fn advance_cookie(&mut self) -> Option<&BrowserCandidate> {
-        if self.cookie_index + 1 < self.cookie_candidates.len() {
-            self.cookie_index += 1;
+        let next_step = self.cookie_step + 1;
+        if let Some(cand) = next_step
+            .checked_sub(1)
+            .and_then(|idx| self.cookie_candidates.get(idx))
+        {
+            self.cookie_step = next_step;
             self.started_at = Instant::now();
             self.saw_active_load = false;
-            self.cookie_candidates.get(self.cookie_index)
+            Some(cand)
         } else {
             None
         }
     }
 }
 
-/// Clasifica un fallo de carga de URL en uno de los errores propios del diálogo.
-pub fn classify_stream_failure(url: &str) -> UrlDialogError {
+pub fn ytdlp_command() -> Command {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let exe_win = dir.join("yt-dlp.exe");
+            if exe_win.is_file() {
+                return Command::new(exe_win);
+            }
+            let exe_unix = dir.join("yt-dlp");
+            if exe_unix.is_file() {
+                return Command::new(exe_unix);
+            }
+        }
+    }
+    Command::new("yt-dlp")
+}
+
+pub fn is_ytdlp_available() -> bool {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join("yt-dlp.exe").is_file() || dir.join("yt-dlp").is_file() {
+                return true;
+            }
+        }
+    }
+
+    let mut cmd = ytdlp_command();
+    cmd.arg("--version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+pub fn ytdlp_version() -> Option<String> {
+    let mut cmd = ytdlp_command();
+    cmd.arg("--version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if ver.is_empty() { None } else { Some(ver) }
+}
+
+pub fn check_or_update_ytdlp() -> Result<String, String> {
+    if !is_ytdlp_available() {
+        return Err("No se encontró yt-dlp.exe junto a Kynex.exe ni en el PATH.".to_string());
+    }
+    let before = ytdlp_version().unwrap_or_else(|| "desconocida".to_string());
+    let mut cmd = ytdlp_command();
+    cmd.arg("-U");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    match cmd.output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            eprintln!(
+                "[KYNEX] yt-dlp -U status={} stdout={} stderr={}",
+                out.status, stdout, stderr
+            );
+            if out.status.success() {
+                let after = ytdlp_version().unwrap_or(before);
+                if stdout.to_ascii_lowercase().contains("up to date") {
+                    Ok(format!("yt-dlp ya está al día ({after})."))
+                } else {
+                    Ok(format!("yt-dlp actualizado ({after})."))
+                }
+            } else if !stderr.is_empty() {
+                Err(format!("No se pudo actualizar yt-dlp: {stderr}"))
+            } else {
+                Err("No se pudo actualizar yt-dlp.".to_string())
+            }
+        }
+        Err(e) => Err(format!("Error ejecutando yt-dlp -U: {e}")),
+    }
+}
+
+/// Wrapper compatible para llamadas existentes sin diagnóstico previo de yt-dlp.
+pub fn classify_stream_failure(url: &str, tried_cookies: bool) -> UrlDialogError {
+    classify_stream_failure_with_hint(url, tried_cookies, None)
+}
+
+/// Clasifica un fallo de carga de URL usando el diagnóstico real de yt-dlp cuando está disponible.
+pub fn classify_stream_failure_with_hint(
+    url: &str,
+    tried_cookies: bool,
+    hint: Option<StreamFailureHint>,
+) -> UrlDialogError {
     let lower = url.to_ascii_lowercase();
     let path_part = lower.split(['?', '#']).next().unwrap_or(&lower);
     let unsupported_exts = [
@@ -387,8 +537,124 @@ pub fn classify_stream_failure(url: &str) -> UrlDialogError {
     }
 
     if needs_browser_cookies_fallback(url) {
-        return UrlDialogError::RequiresAgeVerification;
+        if !is_ytdlp_available() {
+            return UrlDialogError::MissingYtDlp;
+        }
+        match hint {
+            Some(StreamFailureHint::RequiresAuthOrAge) => {
+                if (tried_cookies && crate::browser_cookies::any_dpapi_failed())
+                    || crate::browser_cookies::any_v20_blocked()
+                {
+                    return UrlDialogError::CookieDecryptionFailed;
+                }
+                return UrlDialogError::RequiresAgeVerification;
+            }
+            Some(StreamFailureHint::BotCheck) => {
+                if (tried_cookies && crate::browser_cookies::any_dpapi_failed())
+                    || crate::browser_cookies::any_v20_blocked()
+                {
+                    return UrlDialogError::CookieDecryptionFailed;
+                }
+                return UrlDialogError::BotVerificationRequired;
+            }
+            Some(StreamFailureHint::CookieDpapiFailed) => {
+                return UrlDialogError::CookieDecryptionFailed;
+            }
+            Some(StreamFailureHint::HttpForbiddenOrRateLimit) => {
+                return UrlDialogError::HttpForbiddenOrRateLimit;
+            }
+            Some(StreamFailureHint::MissingDependency) => {
+                return UrlDialogError::MissingDependency;
+            }
+            Some(StreamFailureHint::Other) => {
+                if is_youtube_playlist_url(url) {
+                    return UrlDialogError::PlaylistLoadFailed;
+                }
+                return UrlDialogError::ConnectionFailed;
+            }
+            None => {
+                if tried_cookies && crate::browser_cookies::any_dpapi_failed() {
+                    return UrlDialogError::CookieDecryptionFailed;
+                }
+            }
+        }
     }
 
     UrlDialogError::ConnectionFailed
+}
+
+pub fn is_youtube_playlist_url(url: &str) -> bool {
+    if !is_youtube_url(url) {
+        return false;
+    }
+    let lower = url.trim().to_ascii_lowercase();
+    lower.contains("/playlist?") || lower.contains("?list=") || lower.contains("&list=")
+}
+
+pub fn normalize_youtube_mix_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if !is_youtube_url(trimmed) {
+        return trimmed.to_string();
+    }
+    if youtube_single_video_url(trimmed).is_some() {
+        return trimmed.to_string();
+    }
+    if let Some((_, query)) = trimmed.split_once('?') {
+        for pair in query.split('&') {
+            let pair_clean = pair.split('#').next().unwrap_or(pair);
+            if let Some((k, v)) = pair_clean.split_once('=') {
+                if k == "list" {
+                    let list_id = v.trim();
+                    let seed_opt = if list_id.starts_with("RDAMVM") && list_id.len() == 17 {
+                        Some(&list_id[6..])
+                    } else if (list_id.starts_with("RDMM")
+                        || list_id.starts_with("RDQM")
+                        || list_id.starts_with("RDEM"))
+                        && list_id.len() == 15
+                    {
+                        Some(&list_id[4..])
+                    } else if list_id.starts_with("RD") && list_id.len() == 13 {
+                        Some(&list_id[2..])
+                    } else {
+                        None
+                    };
+                    if let Some(seed) = seed_opt {
+                        return format!(
+                            "https://www.youtube.com/watch?v={seed}&list={list_id}&start_radio=1"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+pub fn youtube_single_video_url(url: &str) -> Option<String> {
+    if !is_youtube_url(url) {
+        return None;
+    }
+    let trimmed = url.trim();
+    if let Some((_, query)) = trimmed.split_once('?') {
+        for pair in query.split('&') {
+            let pair_clean = pair.split('#').next().unwrap_or(pair);
+            if let Some((k, v)) = pair_clean.split_once('=') {
+                if k == "v" && !v.trim().is_empty() {
+                    return Some(format!("https://www.youtube.com/watch?v={}", v.trim()));
+                }
+            }
+        }
+    }
+    let host = stream_host_label(trimmed).to_ascii_lowercase();
+    if host == "youtu.be" || host.ends_with(".youtu.be") {
+        let after_scheme = trimmed.split_once("://").map(|(_, r)| r).unwrap_or(trimmed);
+        let path_only = after_scheme.split(['?', '#']).next().unwrap_or("");
+        if let Some((_, vid)) = path_only.split_once('/') {
+            let id = vid.trim();
+            if !id.is_empty() {
+                return Some(format!("https://www.youtube.com/watch?v={id}"));
+            }
+        }
+    }
+    None
 }

@@ -149,13 +149,22 @@ impl StreamQualityState {
         &mut self,
         metrics: StreamMetrics,
         is_playing: bool,
+        is_live: bool,
     ) -> Option<StreamQuality> {
         if self.mode != StreamQuality::Auto || !is_playing {
             return None;
         }
 
         let now = Instant::now();
-        let low_cache = metrics.paused_for_cache || metrics.demuxer_cache_duration < 1.2;
+        // En directos (Kick/Twitch/Live), el borde en vivo suele tener <1.2s de buffer de forma normal.
+        // Solo contar corte si realmente se pausó por caché, o en VOD tras el arranque inicial.
+        let low_cache = if is_live {
+            metrics.paused_for_cache
+        } else {
+            metrics.paused_for_cache
+                || (now.duration_since(self.last_switch_at) >= Duration::from_secs(6)
+                    && metrics.demuxer_cache_duration < 1.2)
+        };
 
         if low_cache {
             self.healthy_since = None;

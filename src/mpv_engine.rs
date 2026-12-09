@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, SubtitleStyleConfig};
+use crate::config::{AppConfig, DecodeMode, SubtitleStyleConfig};
 use libloading::{Library, Symbol};
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
 use std::sync::Arc;
@@ -177,8 +177,11 @@ impl MpvEngine {
                 &mut wid_val as *mut i64 as *mut c_void,
             );
 
+            engine.set_option_str("terminal", "yes");
+            engine.set_option_str("msg-level", "all=warn,ytdl_hook=debug,cplayer=info,vo=info");
             engine.set_option_str("vo", "gpu");
             engine.set_option_str("hwdec", "auto-safe");
+            engine.set_option_str("hwdec-codecs", DecodeMode::AutoSafe.mpv_hwdec_codecs());
             engine.set_option_str("profile", "fast");
             engine.set_option_str("scale", "bilinear");
             engine.set_option_str("keep-open", "yes");
@@ -193,13 +196,24 @@ impl MpvEngine {
             engine.set_option_str("input-default-bindings", "no");
             engine.set_option_str("input-vo-keyboard", "no");
 
+            // Buffer amplio y reconexión HTTP para reducir "Almacenando..." en videos largos
+            engine.set_option_str("cache", "yes");
+            engine.set_option_str("demuxer-max-bytes", "256MiB");
+            engine.set_option_str("demuxer-max-back-bytes", "64MiB");
+            engine.set_option_str("demuxer-readahead-secs", "120");
+            engine.set_option_str("network-timeout", "15");
+            engine.set_option_str(
+                "stream-lavf-o",
+                "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+            );
+
             // Prioridad de idioma y detección robusta de subtítulos
             engine.set_option_str("slang", "spa,es,es-419,es-ES,lat,eng,en");
             engine.set_option_str("sub-auto", "fuzzy");
             engine.set_option_str("sub-codepage", "utf8:cp1252");
             engine.set_option_str("demuxer-mkv-subtitle-preroll", "yes");
 
-            // DirectWrite + carpeta de fuentes de Kynex (%APPDATA%\Kynex\fonts)
+            // DirectWrite + carpeta de fuentes de Nymex (%APPDATA%\Nymex\fonts)
             engine.set_option_str("sub-font-provider", "directwrite");
             let app_fonts = AppConfig::app_dir().join("fonts");
             if app_fonts.is_dir() {
@@ -213,10 +227,10 @@ impl MpvEngine {
                 }
             }
 
-            // Anclaje dentro del vídeo activo (sobre el borde negro inferior)
+            // Anclaje inferior estable para subtítulos
             engine.set_option_str("sub-align-y", "bottom");
             engine.set_option_str("sub-pos", "100");
-            engine.set_option_str("sub-use-margins", "no");
+            engine.set_option_str("sub-use-margins", "yes");
             engine.set_option_str("sub-scale-by-window", "yes");
             engine.set_option_str("sub-ass-override", "force");
 
@@ -248,8 +262,17 @@ impl MpvEngine {
         }
     }
 
+    pub fn apply_decode_mode(&self, mode: DecodeMode) {
+        self.set_property_str("hwdec", mode.mpv_hwdec());
+        self.set_property_str("hwdec-codecs", mode.mpv_hwdec_codecs());
+    }
+
     pub fn set_ytdl_format(&self, fmt: &str) {
         self.set_property_str("ytdl-format", fmt);
+    }
+
+    pub fn seek_absolute(&self, pos: f64) {
+        self.command_str(&format!("seek {:.3} absolute+exact", pos.max(0.0)));
     }
 
     /// Calcula y aplica `sub-margin-y` para mantener los subtítulos encima de la barra
@@ -303,7 +326,6 @@ impl MpvEngine {
         };
 
         self.set_property_str("sub-ass-override", "force");
-        self.set_property_str("sub-use-margins", "no");
         self.set_property_str("sub-font", &style.font_family);
         self.set_property_str(
             "sub-ass-style-overrides",
@@ -380,11 +402,6 @@ impl MpvEngine {
         }
     }
 
-    pub fn seek_absolute(&self, pos: f64) {
-        let target = pos.max(0.0);
-        self.command_str(&format!("seek {target:.3} absolute"));
-    }
-
     pub fn toggle_pause(&self) {
         self.command_str("cycle pause");
     }
@@ -397,38 +414,42 @@ impl MpvEngine {
         self.get_string(prop)
     }
 
-    pub fn get_path(&self) -> String {
-        self.get_string("path")
-    }
-
     pub fn get_media_title(&self) -> String {
         self.get_string("media-title")
     }
 
-    pub fn get_current_chapter(&self) -> i64 {
-        let Ok(name) = CString::new("chapter") else {
-            return -1;
-        };
-        let mut val: i64 = -1;
-        let res = unsafe {
-            (self.api.get_property)(
-                self.handle,
-                name.as_ptr(),
-                MPV_FORMAT_INT64,
-                &mut val as *mut i64 as *mut c_void,
-            )
-        };
-        if res == 0 { val } else { -1 }
+    pub fn get_path(&self) -> String {
+        self.get_string("path")
     }
 
     pub fn get_chapter_count(&self) -> i64 {
         self.get_i64("chapter-list/count")
     }
 
+    pub fn get_current_chapter(&self) -> i64 {
+        let val = self.get_i64("chapter");
+        if val < 0 { -1 } else { val }
+    }
+
     pub fn get_chapter_info(&self, idx: i64) -> (String, f64) {
         let title = self.get_string(&format!("chapter-list/{idx}/title"));
         let time = self.get_f64(&format!("chapter-list/{idx}/time"));
         (title, time)
+    }
+
+    pub fn get_video_tracks(&self) -> Vec<(i64, i64)> {
+        let count = self.get_i64("track-list/count");
+        let mut out = Vec::new();
+        for i in 0..count {
+            if self.get_string(&format!("track-list/{i}/type")) == "video" {
+                let id = self.get_i64(&format!("track-list/{i}/id"));
+                let h = self.get_i64(&format!("track-list/{i}/demux-h"));
+                if id > 0 && h > 0 {
+                    out.push((id, h));
+                }
+            }
+        }
+        out
     }
 
     fn get_f64(&self, prop: &str) -> f64 {
@@ -523,20 +544,6 @@ impl MpvEngine {
         list
     }
 
-    pub fn get_video_tracks(&self) -> Vec<(i64, i64)> {
-        let count = self.get_i64("track-list/count");
-        let mut list = Vec::new();
-        for i in 0..count {
-            let track_type = self.get_string(&format!("track-list/{i}/type"));
-            if track_type == "video" {
-                let id = self.get_i64(&format!("track-list/{i}/id"));
-                let height = self.get_i64(&format!("track-list/{i}/demux-h"));
-                list.push((id, height));
-            }
-        }
-        list
-    }
-
     pub fn get_state(&self) -> PlaybackState {
         PlaybackState {
             time_pos: self.get_f64("time-pos"),
@@ -557,12 +564,14 @@ impl MpvEngine {
         let aid = self.get_string("aid");
         let has_video_track = !vid.is_empty() && vid != "no";
         let has_audio_track = !aid.is_empty() && aid != "no";
+        let vo_configured =
+            self.get_bool("vo-configured") || self.get_i64("video-out-params/w") > 0;
         crate::streaming::StreamMetrics {
             paused_for_cache: self.get_bool("paused-for-cache"),
             demuxer_cache_duration: self.get_f64("demuxer-cache-duration"),
             idle_active: self.get_bool("idle-active"),
             has_video_or_audio: has_video_track || has_audio_track,
-            vo_configured: self.get_bool("vo-configured"),
+            vo_configured,
             has_video_track,
             has_audio_track,
         }
